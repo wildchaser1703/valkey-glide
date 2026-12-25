@@ -1,0 +1,141 @@
+name: Verify GLIDE IAM server setup
+on:
+  push:
+    branches: ['ci/verify-iam-8353']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  TEST_FILE: glide-core/tests/test_client.rs
+  BASE_BLOB: bc154b9d014f89c6ba4b8272f12837a9dbc7ee50
+  PATCH_BLOB: d65ad833ede51f9d0e9c73fdd1b47657a1fa41ab
+jobs:
+  iam:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          engine-version: '9.2'
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run the grouped tests on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object "$TEST_FILE")" = "$BASE_BLOB"
+          redis-server --version
+          rustc --version
+          cat > "$RUNNER_TEMP/iam-group" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/glide-core"
+          cargo test --locked --features proto,socket-layer,standalone_heartbeat --test test_client -- as_iam_user iam_reauth_discards iam_rotation pool_borrow | tee "$RUNNER_TEMP/results"
+          grep -qF 'test result: ok. 8 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/results"
+          SCRIPT
+          bash "$RUNNER_TEMP/iam-group"
+      - name: Verify the exact one-line patch and run the group 20 times
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '7367d' "$TEST_FILE"
+          test "$(git hash-object "$TEST_FILE")" = "$PATCH_BLOB"
+          git diff --check
+          git diff -- "$TEST_FILE"
+          for i in {1..20}; do
+            echo "Normal startup $i/20"
+            bash "$RUNNER_TEMP/iam-group"
+          done
+      - name: Exercise delayed TLS startup at 1 and 2.5 seconds
+        shell: bash
+        run: |
+          set -euo pipefail
+          REAL_SERVER="$(command -v redis-server)"
+          export REAL_SERVER
+          mkdir "$RUNNER_TEMP/slow"
+          cat > "$RUNNER_TEMP/slow/redis-server" <<'SCRIPT'
+          #!/bin/sh
+          set -eu
+          if [ "$1" = --tls-port ]; then
+            sleep "$START_DELAY"
+            echo "$2" >> "$LAUNCH_LOG"
+          fi
+          exec "$REAL_SERVER" "$@"
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/slow/redis-server"
+          export PATH="$RUNNER_TEMP/slow:$PATH"
+          for delay in 1 2.5; do
+            export START_DELAY="$delay" LAUNCH_LOG="$RUNNER_TEMP/launches-$delay"
+            bash "$RUNNER_TEMP/iam-group"
+            count=$(wc -l < "$LAUNCH_LOG")
+            echo "Delayed TLS launches at ${delay}s: $count"
+            test "$count" -ge 7
+          done
+  core:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      VALKEY_GLIDE_DNS_TESTS_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Apply and check the test-only diff
+        run: |
+          test "$(git hash-object "$TEST_FILE")" = "$BASE_BLOB"
+          sed -i '7367d' "$TEST_FILE"
+          test "$(git hash-object "$TEST_FILE")" = "$PATCH_BLOB"
+          git diff --check
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          engine-version: '9.2'
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-dns-tests
+        with:
+          os: ubuntu
+      - name: Run Rust core tests
+        working-directory: glide-core
+        run: cargo test --locked --features proto,socket-layer,standalone_heartbeat
+      - name: Check features and release build
+        working-directory: glide-core
+        run: |
+          cargo check --locked --benches --all-features
+          cargo check --locked --no-default-features
+          cargo build --locked --release
+  lint:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+      - uses: ./.github/actions/install-protoc
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check the patch, formatting, Clippy and docs
+        run: |
+          test "$(git hash-object "$TEST_FILE")" = "$BASE_BLOB"
+          sed -i '7367d' "$TEST_FILE"
+          test "$(git hash-object "$TEST_FILE")" = "$PATCH_BLOB"
+          cd glide-core
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          RUSTDOCFLAGS=-Dwarnings cargo doc --locked --no-deps --document-private-items
+      - name: Check dependency policies
+        working-directory: glide-core
+        run: |
+          cargo install --locked cargo-deny
+          cargo deny --config "$GITHUB_WORKSPACE/deny.toml" check
