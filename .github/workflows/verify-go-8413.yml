@@ -1,0 +1,90 @@
+name: Verify Go GeoPos missing members
+on:
+  push:
+    branches: ['ci/verify-go-8413']
+permissions:
+  contents: read
+jobs:
+  geopos:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: go/go.sum
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.2'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          key: glide-8413-linux-${{ hashFiles('ffi/Cargo.lock') }}
+          path: |
+            ffi/target
+            ~/.cargo/registry
+            ~/.cargo/git
+      - uses: ./.github/actions/setup-dns-tests
+        with:
+          os: ubuntu
+      - name: Build the Go binding and verify the source files
+        working-directory: go
+        shell: bash
+        run: |
+          test "$(git hash-object response_handlers.go)" = 25dfbc2cfdddd25b265e6bacfbf148ac7fdae3f4
+          test "$(git hash-object integTest/shared_commands_test.go)" = b86f710b51e9425000ee9b475c5d65f3d5f402fb
+          make install-tools build
+      - name: Reproduce the nil position error on main with both clients
+        working-directory: go
+        shell: bash
+        run: |
+          trap 'git restore -- response_handlers.go' EXIT
+          git show 2db4323adc409d68161b673de86dffd46b802902:go/response_handlers.go > response_handlers.go
+          if go test -v -count=1 ./integTest/... -run '^TestGlideTestSuite$/^TestGeoPos_MissingMember$' > "$RUNNER_TEMP/before.log" 2>&1; then
+            cat "$RUNNER_TEMP/before.log"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/before.log"
+          for client in glide.Client glide.ClusterClient; do
+            grep -F "=== RUN   TestGlideTestSuite/TestGeoPos_MissingMember/$client" "$RUNNER_TEMP/before.log"
+          done
+          test "$(grep -Fc 'unexpected type received: nil, expected: []float64' "$RUNNER_TEMP/before.log")" -ge 2
+          ! grep -F 'panic:' "$RUNNER_TEMP/before.log"
+      - name: Test GeoPos directly, in pipelines and in transactions
+        working-directory: go
+        shell: bash
+        run: |
+          go test -v -count=1 ./integTest/... -run '^TestGlideTestSuite$/^(TestGeoPos|TestGeoPos_MissingMember|TestBatchGeoSpatial)$' | tee "$RUNNER_TEMP/after.log"
+          for client in Client ClusterClient; do
+            for method in TestGeoPos TestGeoPos_MissingMember; do
+              grep -F -- "--- PASS: TestGlideTestSuite/$method/glide.$client " "$RUNNER_TEMP/after.log"
+            done
+            for mode in transaction pipeline; do
+              grep -F -- "--- PASS: TestGlideTestSuite/TestBatchGeoSpatial/$client/$mode " "$RUNNER_TEMP/after.log"
+            done
+          done
+      - name: Check static analysis and formatting
+        working-directory: go
+        run: make lint-ci
+      - name: Run unit, integration, TLS and OpenTelemetry tests
+        working-directory: go
+        env:
+          VALKEY_GLIDE_DNS_TESTS_ENABLED: "1"
+          AWS_ACCESS_KEY_ID: test_access_key
+          AWS_SECRET_ACCESS_KEY: test_secret_key
+          AWS_SESSION_TOKEN: test_session_token
+        run: |
+          ulimit -n 65536 2>/dev/null || true
+          make -k unit-test integ-test tls-test opentelemetry-test
+      - name: Run examples and check for unintended changes
+        working-directory: go
+        run: |
+          make example-test
+          git diff --exit-code
