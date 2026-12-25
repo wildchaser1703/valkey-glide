@@ -99,7 +99,7 @@ jobs:
         shell: bash
         run: |
           ulimit -n 65536 2>/dev/null || true
-          python3 dev.py test --args --async-backend=asyncio --async-backend=trio -k "" \
+          python3 dev.py test --args --async-backend=asyncio --async-backend=trio --async-backend=uvloop -k "" \
             tests/sync_tests/test_sync_pool.py tests/async_tests/test_async_pool.py \
             tests/async_tests/test_async_pool_backends.py \
             tests/sync_tests/test_sync_address_resolver.py tests/async_tests/test_address_resolver.py
