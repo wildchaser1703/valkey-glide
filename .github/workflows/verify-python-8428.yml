@@ -1,0 +1,115 @@
+name: Verify Python pool address resolvers
+on:
+  push:
+    branches: ['ci/verify-python-8428']
+permissions:
+  contents: read
+jobs:
+  python-pool:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/python/target
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      BASE_SHA: 2db4323adc409d68161b673de86dffd46b802902
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Build both Python clients and install Valkey
+        uses: ./.github/actions/build-python-wrapper
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          engine-version: '9.0.1'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          cache-cargo-target: 'true'
+      - name: Prove all four tests reach the native interface before the fix
+        working-directory: python
+        shell: bash
+        run: |
+          export PYTHONPATH="$PWD/glide-sync:$PWD/glide-async/python:$PWD/glide-shared:$PWD"
+          files=(glide-sync/glide_sync/client_pool.py glide-async/python/glide/client_pool.py)
+          trap 'git restore -- "${files[@]}"' EXIT
+          for file in "${files[@]}"; do
+            git show "$BASE_SHA:python/$file" > "$file"
+          done
+          status=0
+          .env/bin/python -m pytest --noconftest -v --tb=short \
+            tests/sync_tests/test_sync_pool.py::TestPoolAddressResolverRejection \
+            tests/async_tests/test_async_pool.py::TestPoolAddressResolverRejection \
+            > "$RUNNER_TEMP/before.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/before.log"
+          test "$status" -eq 1
+          grep -F '4 failed' "$RUNNER_TEMP/before.log"
+          test "$(grep -c "AttributeError: 'NoneType' object has no attribute 'ffi'" "$RUNNER_TEMP/before.log")" -eq 4
+      - name: Run the four constructor tests without a server
+        working-directory: python
+        shell: bash
+        run: |
+          .env/bin/python -m pytest --noconftest -v \
+            tests/sync_tests/test_sync_pool.py::TestPoolAddressResolverRejection \
+            tests/async_tests/test_async_pool.py::TestPoolAddressResolverRejection | tee "$RUNNER_TEMP/after.log"
+          grep -F '4 passed' "$RUNNER_TEMP/after.log"
+      - name: Verify the factory error and that neither the probe nor resolver runs
+        working-directory: python
+        run: |
+          .env/bin/python - <<'PY'
+          import anyio
+          from unittest.mock import Mock, patch
+          from glide import AsyncClientPool
+          from glide_sync import ClientPool
+          from glide_shared.config import GlideClientConfiguration, GlideClusterClientConfiguration, NodeAddress
+
+          expected = "Pool clients cannot use a custom address resolver. Resolve addresses before configuring the pool."
+
+          async def check():
+              for config_class in (GlideClientConfiguration, GlideClusterClientConfiguration):
+                  for pool in (ClientPool, AsyncClientPool):
+                      resolver = Mock(side_effect=AssertionError("unexpected resolver call"))
+                      config = config_class([NodeAddress("db.invalid", 6379)], address_resolver=resolver)
+                      with patch("glide_sync.client_pool.GlideClient.create") as sync_probe, \
+                           patch("glide.client_pool.GlideClient.create") as async_probe, \
+                           patch("glide.client_pool.GlideClusterClient.create") as cluster_probe:
+                          try:
+                              if pool is ClientPool:
+                                  pool.create(config)
+                              else:
+                                  await pool.create(config)
+                          except ValueError as error:
+                              assert str(error) == expected, error
+                          else:
+                              raise AssertionError("factory accepted resolver")
+                          for callback in (resolver, sync_probe, async_probe, cluster_probe):
+                              callback.assert_not_called()
+                      print(pool.__name__, config_class.__name__, "passed")
+
+          for backend in ("asyncio", "trio"):
+              print(backend)
+              anyio.run(check, backend=backend)
+          PY
+      - name: Test both pools, backends and direct resolvers with standalone and clustered Valkey
+        working-directory: python
+        shell: bash
+        run: |
+          ulimit -n 65536 2>/dev/null || true
+          python3 dev.py test --args --async-backend=asyncio --async-backend=trio -k "" \
+            tests/sync_tests/test_sync_pool.py tests/async_tests/test_async_pool.py \
+            tests/async_tests/test_async_pool_backends.py \
+            tests/sync_tests/test_sync_address_resolver.py tests/async_tests/test_address_resolver.py
+      - name: Check Python formatting, lint and types
+        if: always() && !cancelled()
+        working-directory: python
+        run: python3 dev.py lint --check
+      - name: Check Rust formatting and tracked files
+        if: always() && !cancelled()
+        run: |
+          cargo fmt --manifest-path ffi/Cargo.toml --all -- --check
+          git diff --check "$BASE_SHA" HEAD
+          git diff --exit-code
