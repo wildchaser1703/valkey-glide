@@ -1,0 +1,81 @@
+name: Verify Go FunctionStats
+on:
+  push:
+    branches: ['ci/verify-go-8412']
+permissions:
+  contents: read
+jobs:
+  function-stats:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: go/go.sum
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.0.1'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          key: glide-8412-linux-${{ hashFiles('ffi/Cargo.lock') }}
+          path: |
+            ffi/target
+            ~/.cargo/registry
+            ~/.cargo/git
+      - name: Build the Go binding and Rust library
+        working-directory: go
+        run: make install-tools build
+      - name: Reproduce the original panic with the new converter test
+        working-directory: go
+        shell: bash
+        run: |
+          trap 'git restore -- internal/converters.go' EXIT
+          git show 2db4323adc409d68161b673de86dffd46b802902:go/internal/converters.go > internal/converters.go
+          if go test -count=1 ./internal -run '^TestConvertFunctionStatsResponse$' > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'The regression did not reproduce'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/before.log"
+          grep -F 'panic: interface conversion:' "$RUNNER_TEMP/before.log"
+          grep -F 'ConvertFunctionStatsResponse' "$RUNNER_TEMP/before.log"
+      - name: Run all unit tests and repeat the converter test under the race detector
+        working-directory: go
+        run: |
+          make unit-test
+          go test -v -race -count=3 ./internal -run '^TestConvertFunctionStatsResponse'
+      - name: Run a live function on standalone Valkey and a cluster
+        working-directory: go
+        shell: bash
+        run: |
+          make long-timeout-test test-filter=TestLongTimeoutFunctionStatsWhileRunning
+          for mode in standalone cluster; do
+            grep -F -- "--- PASS: TestGlideTestSuite/TestLongTimeoutFunctionStatsWhileRunning/$mode " reports/long-timeout-integ-tests.log
+          done
+      - name: Check idle and routed results
+        working-directory: go
+        shell: bash
+        run: |
+          make integ-test test-filter=TestFunctionStats | tee "$RUNNER_TEMP/idle.log"
+          for method in TestFunctionStats TestFunctionStatsWithoutRoute TestFunctionStatsWithRoute; do
+            grep -F -- "--- PASS: TestGlideTestSuite/$method " "$RUNNER_TEMP/idle.log"
+          done
+      - name: Check function pipelines and transactions
+        working-directory: go
+        shell: bash
+        run: |
+          CC="gcc -fsanitize=address" go test -count=1 -v ./integTest/... -run '^TestGlideTestSuite$/^TestBatchCommandGroups$/[^/]+/^Function_commands$' | tee "$RUNNER_TEMP/batches.log"
+          test "$(grep -Ec -- '--- PASS: TestGlideTestSuite/TestBatchCommandGroups/.+/Function_commands/(transaction|pipeline) ' "$RUNNER_TEMP/batches.log")" -eq 4
+      - name: Check formatting, static analysis and worktree
+        working-directory: go
+        run: |
+          make lint-ci
+          git diff --exit-code
