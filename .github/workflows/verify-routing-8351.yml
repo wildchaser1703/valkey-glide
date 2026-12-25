@@ -1,0 +1,207 @@
+name: Verify keyless subcommand routing
+on:
+  push:
+    branches: ['ci/verify-routing-8351']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+  BASE: 2db4323adc409d68161b673de86dffd46b802902
+  ROUTING: glide-core/redis-rs/redis/src/cluster_routing.rs
+  TEST_FILE: glide-core/tests/test_cluster_client.rs
+  FIX: de5e5d06e6d49428bf71ef620305ddd34375ba51
+  TEST_BLOB: 8059a37980c269c55a128af328881b8d98dd9575
+  FEATURES: proto,socket-layer,standalone_heartbeat
+jobs:
+  engine:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '7.2.5'
+      - name: Verify inputs and apply only the regression tests to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          test "$(git hash-object "$ROUTING")" = "$FIX"
+          test "$(git hash-object "$TEST_FILE")" = "$TEST_BLOB"
+          git diff --check "$BASE" HEAD -- glide-core
+          rustc -V
+          redis-server --version
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          path = Path(os.environ['ROUTING'])
+          original = subprocess.check_output(['git','show',os.environ['BASE']+':'+str(path)])
+          marker = b'    fn test_client_list_routing()'
+          assert original.count(marker) == 1 and path.read_bytes().count(marker) == 1
+          path.write_bytes(original.split(marker)[0] + marker + path.read_bytes().split(marker)[1])
+          PY
+          test "$(git hash-object "$ROUTING")" = "77d972236f56c203282b3c9413cf4cd05c1ad6c7"
+      - name: Confirm MYID is bound to slot 10321 on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd glide-core/redis-rs/redis
+          if cargo test --locked --release --lib test_keyless_subcommand_routing 2>&1 | tee "$RUNNER_TEMP/old"; then exit 1; fi
+          grep -F 'test_keyless_subcommand_routing' "$RUNNER_TEMP/old"
+          grep -F '10321' "$RUNNER_TEMP/old"
+          grep -F '1 failed' "$RUNNER_TEMP/old"
+      - name: Run the engine tests against the fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          git restore -- "$ROUTING"
+          test "$(git hash-object "$ROUTING")" = "$FIX"
+          cd glide-core/redis-rs/redis
+          cargo fmt --all -- --check
+          cargo test --locked --release --lib | tee "$RUNNER_TEMP/engine"
+          grep -F 'test_keyless_subcommand_routing ... ok' "$RUNNER_TEMP/engine"
+      - name: Check engine lint and release build
+        run: |
+          cd glide-core/redis-rs/redis
+          cargo build --locked --release
+          cargo clippy --locked -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+  core:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.2'
+      - name: Verify inputs and apply only the regression tests to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          test "$(git hash-object "$ROUTING")" = "$FIX"
+          test "$(git hash-object "$TEST_FILE")" = "$TEST_BLOB"
+          git diff --check "$BASE" HEAD -- glide-core
+          rustc -V
+          redis-server --version
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          path = Path(os.environ['ROUTING'])
+          original = subprocess.check_output(['git','show',os.environ['BASE']+':'+str(path)])
+          marker = b'    fn test_client_list_routing()'
+          assert original.count(marker) == 1 and path.read_bytes().count(marker) == 1
+          path.write_bytes(original.split(marker)[0] + marker + path.read_bytes().split(marker)[1])
+          PY
+          test "$(git hash-object "$ROUTING")" = "77d972236f56c203282b3c9413cf4cd05c1ad6c7"
+      - name: Reproduce the false CrossSlot on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd glide-core
+          if cargo test --locked --features "$FEATURES" --test test_cluster_client test_transaction_with_cluster_myid_uses_the_key_slot 2>&1 | tee "$RUNNER_TEMP/red"; then exit 1; fi
+          grep -E 'CrossSlot|Received crossed slots in pipeline' "$RUNNER_TEMP/red"
+          grep -F '1 failed' "$RUNNER_TEMP/red"
+      - name: Check the transaction and default and explicit routes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git restore -- "$ROUTING"
+          test "$(git hash-object "$ROUTING")" = "$FIX"
+          cd glide-core
+          cargo fmt --all -- --check
+          cargo test --locked --features "$FEATURES" --test test_cluster_client -- test_transaction_with_cluster_myid_uses_the_key_slot test_send_routing | tee "$RUNNER_TEMP/cluster"
+          grep -F 'test_transaction_with_cluster_myid_uses_the_key_slot ... ok' "$RUNNER_TEMP/cluster"
+          cargo test --locked --features "$FEATURES" --test test_client -- test_pipeline_per_command_route test_pipeline_multi_slot_routing test_pipeline_all_nodes_routing test_pipeline_all_primary_routing | tee "$RUNNER_TEMP/pipeline"
+          grep -E 'test_pipeline_per_command_routes.*ok' "$RUNNER_TEMP/pipeline"
+          cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_send_request_to_all_nodes test_pipeline_with_node_local_state_uses_primary
+          git diff --exit-code -- .
+      - name: Probe all slots and per-connection NO-EVICT on Valkey 9.2 (fork only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'git restore -- "$TEST_FILE"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p=Path(os.environ['TEST_FILE'])
+          source=p.read_text()
+          probe=r"""
+              #[test]
+              fn fork_probe_8351() {
+                  block_on_all(async {
+                      let mut test = setup_test_basics_internal(TestConfiguration {
+                          cluster_mode: ClusterMode::Enabled, shared_server: true,
+                          request_timeout: Some(10000), ..Default::default()
+                      }).await;
+                      let c = &mut test.client;
+                      let mut stats = redis::cmd("CLUSTER");
+                      stats.arg("SLOT-STATS").arg("SLOTSRANGE").arg(0).arg(16383);
+                      let Value::Array(rows) = c.send_command(&mut stats, None).await.unwrap()
+                          else { panic!("expected a combined array") };
+                      let mut ids = rows.iter().map(|row| {
+                          let Value::Array(pair) = row else { panic!("expected slot data") };
+                          let Value::Int(n) = &pair[0] else { panic!("expected slot id") };
+                          *n
+                      }).collect::<Vec<_>>();
+                      ids.sort_unstable();
+                      assert_eq!(ids.len(), 16384);
+                      assert!(ids.into_iter().eq(0..16384));
+                      println!("All 16384 slots once each");
+                      for mode in ["ON", "OFF"] {
+                          let mut toggle = redis::cmd("CLIENT");
+                          toggle.arg("NO-EVICT").arg(mode);
+                          assert_eq!(c.send_command(&mut toggle, None).await.unwrap(), Value::Okay);
+                          let mut info = redis::cmd("CLIENT");
+                          info.arg("INFO");
+                          let all = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
+                          let Value::Map(nodes) = c.send_command(&mut info, Some(all)).await.unwrap()
+                              else { panic!("expected per-node info") };
+                          assert!(nodes.len() >= 3);
+                          println!("NO-EVICT {mode} checking {} nodes", nodes.len());
+                          for (_, reply) in nodes {
+                              let line = match reply {
+                                  Value::BulkString(b) => String::from_utf8(b.to_vec()).unwrap(),
+                                  Value::VerbatimString {text, ..} => text,
+                                  _ => panic!("unexpected info type")
+                              };
+                              let flags=line.split_whitespace().find_map(|v| v.strip_prefix("flags=")).unwrap();
+                              assert_eq!(flags.contains('e'), mode == "ON");
+                          }
+                      }
+                  });
+              }
+          """
+          assert source.rstrip().endswith("}")
+          p.write_text(source.rstrip()[:-1]+probe+"}\n")
+          PY
+          (cd glide-core && cargo test --locked --features "$FEATURES" --test test_cluster_client fork_probe_8351 -- --nocapture) | tee "$RUNNER_TEMP/probe"
+          grep -F 'All 16384 slots once each' "$RUNNER_TEMP/probe"
+      - name: Core unit tests and lint
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- glide-core
+          cd glide-core
+          cargo test --locked --features "$FEATURES" --lib
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo check --locked --no-default-features
