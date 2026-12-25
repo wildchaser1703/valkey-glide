@@ -1,0 +1,190 @@
+name: Verify LOLWUT reply conversion
+on:
+  push:
+    branches: ['ci/verify-lolwut-8364']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  FILE: glide-core/src/client/value_conversion.rs
+  BASE_BLOB: 9ec961af14b6a655def0ee3700f84a843fb3c063
+  PATCHED_BLOB: 69638750524f55b40104c629d342739aaefce388
+jobs:
+  verify:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [regression, core, lint, release]
+    name: ${{ matrix.check }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          engine-version: ${{ matrix.check == 'core' && '9.2' || '' }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Apply the regression case to the unchanged converter
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          test "$(git hash-object "$FILE")" = "$BASE_BLOB"
+          git apply --unidiff-zero - <<'PATCH'
+          diff --git a/glide-core/src/client/value_conversion.rs b/glide-core/src/client/value_conversion.rs
+          --- a/glide-core/src/client/value_conversion.rs
+          +++ b/glide-core/src/client/value_conversion.rs
+          @@ -3215,0 +3216,4 @@ mod tests {
+          +
+          +        let invalid_utf8 = Value::BulkString(b"\xff\xfe".to_vec().into());
+          +        let err = convert_to_expected_type(invalid_utf8, conversion_type).unwrap_err();
+          +        assert_eq!(err.kind(), ErrorKind::TypeError);
+          PATCH
+          test "$(git hash-object "$FILE")" = "4e36b67a1aa5e6385755c91ab2d5a81efd31b186"
+      - name: Require the original UTF-8 panic
+        if: matrix.check == 'regression'
+        shell: bash
+        working-directory: glide-core
+        run: |
+          set -euo pipefail
+          if cargo test --locked --lib convert_lolwut > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'The regression test unexpectedly passed on main'
+            exit 1
+          fi
+          tail -n 35 "$RUNNER_TEMP/before.log"
+          grep -F 'convert_lolwut ... FAILED' "$RUNNER_TEMP/before.log"
+          grep -F 'Utf8Error' "$RUNNER_TEMP/before.log"
+      - name: Apply the converter change and confirm the exact source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --unidiff-zero - <<'PATCH'
+          diff --git a/glide-core/src/client/value_conversion.rs b/glide-core/src/client/value_conversion.rs
+          --- a/glide-core/src/client/value_conversion.rs
+          +++ b/glide-core/src/client/value_conversion.rs
+          @@ -306,16 +306,7 @@ pub(crate) fn convert_to_expected_type(
+          -            match value {
+          -                // RESP 2 response
+          -                Value::BulkString(bytes) => {
+          -                    let text = std::str::from_utf8(&bytes).unwrap();
+          -                    let res = convert_lolwut_string(text);
+          -                    Ok(Value::BulkString(Vec::from(res).into()))
+          -                }
+          -                // RESP 3 response
+          -                Value::VerbatimString {
+          -                    format: _,
+          -                    ref text,
+          -                } => {
+          -                    let res = convert_lolwut_string(text);
+          -                    Ok(Value::BulkString(Vec::from(res).into()))
+          -                }
+          -                _ => Err((
+          +            let text = match &value {
+          +                Value::BulkString(bytes) => std::str::from_utf8(bytes).ok(),
+          +                Value::VerbatimString { text, .. } => Some(text.as_str()),
+          +                _ => None,
+          +            };
+          +            let Some(text) = text else {
+          +                return Err((
+          @@ -325,3 +316,3 @@ pub(crate) fn convert_to_expected_type(
+          -                )
+          -                    .into()),
+          -            }
+          +                ).into());
+          +            };
+          +            Ok(Value::BulkString(convert_lolwut_string(text).into()))
+          PATCH
+          git diff --check
+          git hash-object "$FILE"
+          test "$(git hash-object "$FILE")" = "$PATCHED_BLOB"
+          git diff --stat
+      - name: Verify the regression and all conversion tests
+        if: matrix.check == 'regression'
+        working-directory: glide-core
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib convert_lolwut | tee "$RUNNER_TEMP/after.log"
+          grep -F 'convert_lolwut ... ok' "$RUNNER_TEMP/after.log"
+          cargo test --locked --lib value_conversion::tests | tee "$RUNNER_TEMP/conversion.log"
+          grep -F 'convert_lolwut ... ok' "$RUNNER_TEMP/conversion.log"
+      - name: Check connection reuse on RESP2 and RESP3 with a fork-only mock
+        if: matrix.check == 'regression'
+        working-directory: glide-core
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tests/test_standalone_client.rs")
+          s = p.read_text()
+          assert s.rstrip().endswith("}")
+          p.write_text(s.rstrip()[:-1] + r"""
+
+              #[rstest]
+              #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+              fn lolwut_invalid_utf8_recovery(
+                  #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+              ) {
+                  let mut replies = create_primary_responses();
+                  replies.insert("*1\r\n$6\r\nLOLWUT\r\n".into(),
+                      Value::BulkString(b"\xff\xfe".to_vec().into()));
+                  replies.insert("*3\r\n$6\r\nLOLWUT\r\n$7\r\nVERSION\r\n$1\r\n5\r\n".into(),
+                      Value::BulkString(b"art".to_vec().into()));
+                  let server = ServerMock::new(replies);
+                  let addresses = server.get_addresses();
+                  let request = create_connection_request(&addresses, &TestConfiguration {
+                      protocol, ..Default::default()
+                  });
+                  block_on_all(async {
+                      let mut client = GlideClient::new(request.into(), None).await.unwrap();
+                      let count = server.get_number_of_accepted_connections();
+                      let error = client.send_command(&mut redis::cmd("LOLWUT"), None).await.unwrap_err();
+                      assert_eq!(error.kind(), redis::ErrorKind::TypeError);
+                      assert!(error.to_string().contains("LOLWUT response couldn't be converted to a user-friendly format"));
+                      let mut good = redis::cmd("LOLWUT");
+                      good.arg("VERSION").arg(5);
+                      assert_eq!(client.send_command(&mut good, None).await.unwrap(), Value::BulkString(b"art".to_vec().into()));
+                      assert_eq!(count, server.get_number_of_accepted_connections());
+                  });
+              }
+          }
+          """)
+          PY
+          cargo test --locked --test test_standalone_client lolwut_invalid_utf8_recovery | tee "$RUNNER_TEMP/wire.log"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/wire.log"
+      - uses: ./.github/actions/setup-dns-tests
+        if: matrix.check == 'core'
+        with:
+          os: ubuntu
+      - name: Run the core suite on Valkey 9.2 and check feature combinations
+        if: matrix.check == 'core'
+        working-directory: glide-core
+        env:
+          VALKEY_GLIDE_DNS_TESTS_ENABLED: '1'
+        run: |
+          cargo test --locked --features "proto,socket-layer,standalone_heartbeat"
+          cargo check --locked --benches --all-features
+          cargo check --locked --no-default-features
+      - name: Rustfmt, Clippy and rustdoc
+        if: matrix.check == 'lint'
+        working-directory: glide-core
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          RUSTDOCFLAGS="-Dwarnings" cargo doc --locked --no-deps --document-private-items
+      - name: Release build and dependency checks
+        if: matrix.check == 'release'
+        working-directory: glide-core
+        run: |
+          cargo build --locked --release
+          cargo install --locked cargo-deny
+          cargo deny --config "$GITHUB_WORKSPACE/deny.toml" check
