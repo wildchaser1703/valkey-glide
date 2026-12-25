@@ -48,7 +48,7 @@ jobs:
           cat "$RUNNER_TEMP/before.log"
           test "$status" -eq 1
           grep -F '4 failed' "$RUNNER_TEMP/before.log"
-          test "$(grep -c "AttributeError: 'NoneType' object has no attribute 'ffi'" "$RUNNER_TEMP/before.log")" -eq 4
+          test "$(grep -Ec "^E +AttributeError: 'NoneType' object has no attribute 'ffi'" "$RUNNER_TEMP/before.log")" -eq 4
       - name: Run the four constructor tests without a server
         working-directory: python
         shell: bash
