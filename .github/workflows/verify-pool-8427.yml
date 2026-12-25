@@ -1,0 +1,137 @@
+name: Verify pool creation under slow handshakes
+on:
+  push:
+    branches: ['ci/verify-pool-8427']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  BASE_SHA: 2db4323adc409d68161b673de86dffd46b802902
+jobs:
+  python:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [baseline, candidate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Run the new proxy tests against the original code
+        if: matrix.revision == 'baseline'
+        run: |
+          git restore --source="$BASE_SHA" -- ffi/src/pool_ffi.rs glide-core/src/pool.rs python/glide-async/python/glide/client_pool.py python/glide-shared/glide_shared/_glide_ffi.py
+      - uses: ./.github/actions/build-python-wrapper
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          engine-version: '9.0.1'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Confirm one caller creates surplus sockets on both paths
+        if: matrix.revision == 'baseline'
+        working-directory: python
+        shell: bash
+        run: |
+          code=0
+          .env/bin/python -m pytest -v --tb=short tests/async_tests/test_pool_creation.py -k 'test_slow_pool_creation and 1-0' --async-backend=asyncio > "$RUNNER_TEMP/before" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/before"
+          test "$code" -eq 1
+          grep -F '2 failed' "$RUNNER_TEMP/before"
+          grep -E 'assert ([2-9]|10) == 1' "$RUNNER_TEMP/before"
+      - name: Count proxy sockets for 1, 4 and 10 callers, warmup and abandoned waits
+        if: matrix.revision == 'candidate'
+        working-directory: python
+        shell: bash
+        run: |
+          .env/bin/python -m pytest -v tests/async_tests/test_pool_creation.py --async-backend=asyncio --async-backend=trio | tee "$RUNNER_TEMP/after"
+          grep -E '(20|30) passed' "$RUNNER_TEMP/after"
+          .env/bin/python -m pytest -v tests/async_tests/test_pool_creation.py --async-backend=asyncio --tls
+      - name: Existing pool regressions and lint
+        if: matrix.revision == 'candidate'
+        working-directory: python
+        run: |
+          .env/bin/python -m pytest -v tests/async_tests/test_async_pool_backends.py tests/async_tests/test_async_pool.py tests/sync_tests/test_sync_pool.py
+          python3 dev.py lint --check
+  native:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        binding: [core, ffi, go, java, node]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        if: matrix.binding == 'go'
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
+        if: matrix.binding == 'java'
+        with:
+          distribution: temurin
+          java-version: '11'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        if: matrix.binding == 'node'
+        with:
+          node-version: '24.x'
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          engine-version: '9.0.1'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Rust client pool checks
+        if: matrix.binding == 'core'
+        working-directory: glide-core
+        run: |
+          cargo test --locked --features proto,socket-layer,standalone_heartbeat --lib pool::client_pool
+          cargo check --no-default-features
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+      - name: FFI pool checks and Miri
+        if: matrix.binding == 'ffi'
+        working-directory: ffi
+        run: |
+          cargo test --locked pool_ffi::
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cd miri-tests
+          cargo miri test
+      - name: Go pool integration tests and lint
+        if: matrix.binding == 'go'
+        working-directory: go
+        run: |
+          make install-tools build
+          make unit-test
+          make integ-test test-filter=Pool
+          grep -E -- '--- PASS: .*Pool' reports/integ-tests.log
+          make lint-ci
+      - name: Java JNI pool tests and formatting
+        if: matrix.binding == 'java'
+        working-directory: java
+        run: |
+          ./gradlew --max-workers=2 :client:buildRust :integTest:test --tests '*ClientPoolIntegrationTest'
+          ./gradlew --max-workers=2 :spotlessCheck :client:checkstyleMain
+          cargo fmt --all -- --check
+      - name: Node native pool tests and lint
+        if: matrix.binding == 'node'
+        working-directory: node
+        run: |
+          npm ci
+          npm run build
+          npm test -- --runInBand --runTestsByPath tests/Pool.test.ts
+          npm run lint
+          cd rust-client
+          cargo fmt --all -- --check
