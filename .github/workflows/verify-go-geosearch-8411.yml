@@ -1,0 +1,91 @@
+name: Verify Go GeoSearch 8411
+on:
+  push:
+    branches: ['ci/verify-go-geosearch-8411']
+permissions:
+  contents: read
+jobs:
+  geosearch:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: go/go.sum
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.0.1'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          key: glide-8411-linux-${{ hashFiles('ffi/Cargo.lock') }}
+          path: |
+            ffi/target
+            ~/.cargo/registry
+            ~/.cargo/git
+      - name: Build the Go binding and Rust library
+        working-directory: go
+        run: make install-tools build
+      - name: Reproduce both panics on the unchanged main handlers
+        working-directory: go
+        shell: bash
+        run: |
+          trap 'git restore -- response_handlers.go internal/converters.go' EXIT
+          git restore --source=2db4323adc409d68161b673de86dffd46b802902 -- response_handlers.go internal/converters.go
+          for method in TestGeoSearchWithEmptyInfoOptions TestBatchGeoSearchWithEmptyInfoOptions; do
+            log="$RUNNER_TEMP/$method.log"
+            if go test -v -count=1 ./integTest/... -run "^TestGlideTestSuite$/^$method$" > "$log" 2>&1; then
+              echo "Unexpected pass on main for $method"
+              exit 1
+            fi
+            cat "$log"
+            grep -F 'panic: interface conversion:' "$log"
+            if [[ "$method" == TestGeoSearchWithEmptyInfoOptions ]]; then
+              grep -F 'handleLocationArrayResponse' "$log"
+            else
+              grep -F 'ConvertLocationArrayResponse' "$log"
+            fi
+          done
+      - name: Run all Go unit tests and repeat malformed replies under the race detector
+        working-directory: go
+        run: |
+          make unit-test
+          go test -count=3 -race -v ./internal -run '^TestConvertLocationArrayResponseMalformed$'
+      - name: Check direct calls, transactions and pipelines on standalone and cluster
+        working-directory: go
+        shell: bash
+        run: |
+          make integ-test test-filter=Geo
+          log=reports/integ-tests.log
+          for method in TestGeoSearch TestBatchGeoSpatial TestGeoSearchWithEmptyInfoOptions TestBatchGeoSearchWithEmptyInfoOptions; do
+            grep -F -- "--- PASS: TestGlideTestSuite/$method " "$log"
+          done
+          for client in Client ClusterClient; do
+            grep -F -- "--- PASS: TestGlideTestSuite/TestGeoSearchWithEmptyInfoOptions/glide.$client " "$log"
+            for mode in transaction pipeline; do
+              grep -F -- "--- PASS: TestGlideTestSuite/TestBatchGeoSearchWithEmptyInfoOptions/$client/$mode " "$log"
+            done
+          done
+      - name: Run the GeoSearch examples
+        working-directory: go
+        shell: bash
+        run: |
+          make example-test test-filter=GeoSearch | tee "$RUNNER_TEMP/examples.log"
+          for client in Client ClusterClient; do
+            for method in GeoSearchWithFullOptions GeoSearchWithInfoOptions; do
+              grep -F -- "--- PASS: Example${client}_$method " "$RUNNER_TEMP/examples.log"
+            done
+          done
+      - name: Check static analysis, formatting and the working tree
+        working-directory: go
+        run: |
+          make lint-ci
+          git diff --exit-code
