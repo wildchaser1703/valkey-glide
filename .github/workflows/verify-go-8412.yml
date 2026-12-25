@@ -1,4 +1,4 @@
-name: Verify Go FunctionStats
+name: Verify Go integration and examples for 8412
 on:
   push:
     branches: ['ci/verify-go-8412']
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 2
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version: '1.24.x'
@@ -23,7 +23,7 @@ jobs:
           os: ubuntu
           target: x86_64-unknown-linux-gnu
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          engine-version: '9.0.1'
+          engine-version: '9.2'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           key: glide-8412-linux-${{ hashFiles('ffi/Cargo.lock') }}
@@ -31,28 +31,15 @@ jobs:
             ffi/target
             ~/.cargo/registry
             ~/.cargo/git
-      - name: Build the Go binding and Rust library
-        working-directory: go
-        run: make install-tools build
-      - name: Reproduce the original panic with the new converter test
-        working-directory: go
-        shell: bash
-        run: |
-          trap 'git restore -- internal/converters.go' EXIT
-          git show 2db4323adc409d68161b673de86dffd46b802902:go/internal/converters.go > internal/converters.go
-          if go test -count=1 ./internal -run '^TestConvertFunctionStatsResponse$' > "$RUNNER_TEMP/before.log" 2>&1; then
-            echo 'The regression did not reproduce'
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/before.log"
-          grep -F 'panic: interface conversion:' "$RUNNER_TEMP/before.log"
-          grep -F 'ConvertFunctionStatsResponse' "$RUNNER_TEMP/before.log"
-      - name: Run all unit tests and repeat the converter test under the race detector
+      - uses: ./.github/actions/setup-dns-tests
+        with:
+          os: ubuntu
+      - name: Build Go and confirm the worktree
         working-directory: go
         run: |
-          make unit-test
-          go test -v -race -count=3 ./internal -run '^TestConvertFunctionStatsResponse'
-      - name: Run a live function on standalone Valkey and a cluster
+          make install-tools build
+          git diff --exit-code HEAD^ HEAD -- .
+      - name: Verify the new test on Valkey 9.2
         working-directory: go
         shell: bash
         run: |
@@ -60,21 +47,22 @@ jobs:
           for mode in standalone cluster; do
             grep -F -- "--- PASS: TestGlideTestSuite/TestLongTimeoutFunctionStatsWhileRunning/$mode " reports/long-timeout-integ-tests.log
           done
-      - name: Check idle and routed results
+      - name: Run the Go integration suite
         working-directory: go
-        shell: bash
+        env:
+          VALKEY_GLIDE_DNS_TESTS_ENABLED: "1"
+          AWS_ACCESS_KEY_ID: test_access_key
+          AWS_SECRET_ACCESS_KEY: test_secret_key
+          AWS_SESSION_TOKEN: test_session_token
         run: |
-          make integ-test test-filter=TestFunctionStats | tee "$RUNNER_TEMP/idle.log"
-          for method in TestFunctionStats TestFunctionStatsWithoutRoute TestFunctionStatsWithRoute; do
-            grep -F -- "--- PASS: TestGlideTestSuite/$method " "$RUNNER_TEMP/idle.log"
-          done
-      - name: Check function pipelines and transactions
+          ulimit -n 65536 2>/dev/null || true
+          make -k unit-test integ-test tls-test opentelemetry-test
+      - name: Run the examples
+        if: ${{ !cancelled() && hashFiles('go/reports/integ-tests.log') != '' }}
         working-directory: go
-        shell: bash
-        run: |
-          CC="gcc -fsanitize=address" go test -count=1 -v ./integTest/... -run '^TestGlideTestSuite$/^TestBatchCommandGroups$/[^/]+/^Function_commands$' | tee "$RUNNER_TEMP/batches.log"
-          test "$(grep -Ec -- '--- PASS: TestGlideTestSuite/TestBatchCommandGroups/.+/Function_commands/(transaction|pipeline) ' "$RUNNER_TEMP/batches.log")" -eq 4
-      - name: Check formatting, static analysis and worktree
+        run: make example-test
+      - name: Check formatting and worktree
+        if: ${{ !cancelled() && hashFiles('go/reports/integ-tests.log') != '' }}
         working-directory: go
         run: |
           make lint-ci
