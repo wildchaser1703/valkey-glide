@@ -1415,7 +1415,7 @@ pub(crate) fn route_for_pipeline(pipeline: &crate::Pipeline) -> RedisResult<Opti
             }
             Some(SingleNode(SingleNodeRoutingInfo::RandomPrimary)) => needs_primary = true,
             Some(MultiNode((MultipleNodeRoutingInfo::AllMasters, _))) => {
-                needs_primary |= !cluster_routing::is_readonly(cmd.as_ref());
+                needs_primary = needs_primary || !cluster_routing::is_readonly(cmd.as_ref());
             }
             _ => {}
         }

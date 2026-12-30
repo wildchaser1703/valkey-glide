@@ -6843,6 +6843,17 @@ mod pipeline_routing_tests {
     }
 
     #[test]
+    fn random_primary_command_uses_the_existing_slot() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic().get("{foo}key");
+        pipeline.cmd("GRAPH.UDF").arg("LIST");
+        assert_eq!(
+            route_for_pipeline(&pipeline),
+            Ok(Some(Route::new(12182, SlotAddr::Master)))
+        );
+    }
+
+    #[test]
     fn test_prefer_primary_route_over_replica() {
         let mut pipeline = crate::Pipeline::new();
         pipeline.atomic();

@@ -18,7 +18,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.13', '3.14t']
+        include:
+          - python: '3.13'
+            revision: dbc129e71d861f91181a4ed8acc60a712a5a9d29
+          - python: '3.13'
+            revision: ${{ github.sha }}
+          - python: '3.14t'
+            revision: ${{ github.sha }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -27,7 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
+          ref: ${{ matrix.revision }}
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: ${{ matrix.python }}
@@ -70,13 +76,13 @@ jobs:
           set -euo pipefail
           git diff --check "$ORIGINAL" HEAD -- glide-core
           git merge-base --is-ancestor "$BASE" "$ORIGINAL"
-          git restore --source=f2272da04d9cac9b6d7e348970bc8e03d8524db6 -- glide-core/redis-rs/redis/src
           cd glide-core/redis-rs/redis
+          trap 'git restore -- src' EXIT
+          git restore --source=f2272da04d9cac9b6d7e348970bc8e03d8524db6 -- src
           if cargo test --locked --release --lib -- function_load_and_dump_require_a_primary_without_pinning_a_slot function_dump_alone_does_not_require_a_primary tracking_redirect_is_rejected_before_fan_out 2>&1 | tee "$RUNNER_TEMP/red"; then exit 1; fi
           grep -F 'function_load_and_dump_require_a_primary_without_pinning_a_slot ... FAILED' "$RUNNER_TEMP/red"
           grep -F 'tracking_redirect_is_rejected_before_fan_out ... FAILED' "$RUNNER_TEMP/red"
           grep -F 'function_dump_alone_does_not_require_a_primary ... ok' "$RUNNER_TEMP/red"
-          git restore -- src
       - name: Run routing, engine unit tests and Clippy
         working-directory: glide-core/redis-rs/redis
         shell: bash
@@ -87,6 +93,7 @@ jobs:
           grep -F 'test_keyless_subcommand_routing ... ok' "$RUNNER_TEMP/green"
           grep -F 'function_load_and_dump_require_a_primary_without_pinning_a_slot ... ok' "$RUNNER_TEMP/green"
           grep -F 'tracking_redirect_is_rejected_before_fan_out ... ok' "$RUNNER_TEMP/green"
+          grep -F 'random_primary_command_uses_the_existing_slot ... ok' "$RUNNER_TEMP/green"
           cargo build --locked --release
           cargo clippy --locked -- -D warnings
           cargo clippy --locked --all-targets -- -D warnings
