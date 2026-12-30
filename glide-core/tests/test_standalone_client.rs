@@ -2188,9 +2188,10 @@ mod standalone_client_tests {
         }
 
         block_on_all(async {
-            let mut client = StandaloneClient::create_client(request.into(), None, None, None)
-                .await
-                .unwrap();
+            let mut client =
+                StandaloneClient::create_client(request.into(), None, None, None)
+                    .await
+                    .unwrap();
             let err = client.send_command(&cmd).await.unwrap_err();
             assert_eq!(err.kind(), redis::ErrorKind::ClientError);
         });

@@ -4159,6 +4159,8 @@ where
         fan_out_deadline: Option<std::time::Instant>,
     ) -> OperationResult {
         log_trace_lazy!("cluster", "execute_on_multiple_nodes");
+        cluster_routing::check_broadcast(cmd.as_ref())
+            .map_err(|err| (OperationTarget::FanOut, err))?;
 
         fn by_connection<C>(
             (address, conn): ConnectionAndAddress<ConnectionFuture<C>>,
@@ -6558,18 +6560,18 @@ mod pipeline_routing_tests {
     };
 
     #[test]
-    fn test_first_route_is_found() {
+    fn keyless_write_uses_the_primary_for_a_keyed_read() {
         let mut pipeline = crate::Pipeline::new();
         pipeline.atomic();
 
         pipeline
-            .add_command(cmd("FLUSHALL")) // route to all masters
-            .get("foo") // route to slot 12182
+            .add_command(cmd("FLUSHALL")) // requires a primary
+            .get("foo") // chooses slot 12182
             .add_command(cmd("EVAL")); // route randomly
 
         assert_eq!(
             route_for_pipeline(&pipeline),
-            Ok(Some(Route::new(12182, SlotAddr::ReplicaOptional)))
+            Ok(Some(Route::new(12182, SlotAddr::Master)))
         );
     }
 
@@ -6800,14 +6802,15 @@ mod pipeline_routing_tests {
     }
 
     #[test]
-    fn test_return_none_if_no_route_is_found() {
+    fn keyless_write_uses_a_primary() {
         let mut pipeline = crate::Pipeline::new();
         pipeline.atomic();
         pipeline
             .add_command(cmd("FLUSHALL")) // route to all masters
             .add_command(cmd("EVAL")); // route randomly
 
-        assert_eq!(route_for_pipeline(&pipeline), Ok(None));
+        let route = route_for_pipeline(&pipeline).unwrap().unwrap();
+        assert_eq!(route.slot_addr(), SlotAddr::Master);
     }
 
     #[test]
@@ -9226,8 +9229,15 @@ pub(super) mod refresh_task_resolution_tests {
 
         let mut pipeline = crate::Pipeline::new();
         pipeline.add_command(cmd.as_ref().clone());
-        let result = map_pipeline_to_nodes(&pipeline, core, None).await;
+        let result = map_pipeline_to_nodes(&pipeline, core.clone(), None).await;
         assert!(matches!(result, Err((_, err)) if err.kind() == ErrorKind::ClientError));
+
+        let route = InternalSingleNodeRouting::ByAddress("resolved-node:6381".into());
+        let (nodes, _) = map_pipeline_to_nodes(&pipeline, core, Some(route))
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes.contains_key("resolved-node:6381"));
     }
 
     #[tokio::test]

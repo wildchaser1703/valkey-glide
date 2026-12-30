@@ -13,13 +13,12 @@ env:
   BASE: dbc129e71d861f91181a4ed8acc60a712a5a9d29
   ORIGINAL: 348f5c53d19f23f0aaefda8309d32aefcff76305
 jobs:
-  comparison:
+  python:
     if: github.repository == 'wildchaser1703/valkey-glide'
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.13']
-        revision: ['dbc129e71d861f91181a4ed8acc60a712a5a9d29', '348f5c53d19f23f0aaefda8309d32aefcff76305']
+        python: ['3.13', '3.14t']
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -28,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ${{ matrix.revision }}
+
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: ${{ matrix.python }}
@@ -46,11 +45,11 @@ jobs:
           git rev-parse HEAD
           redis-server --version
           tests=(tests/async_tests/test_batch.py::TestBatch::test_transaction_function_dump_restore tests/sync_tests/test_sync_batch.py::TestSyncBatch::test_sync_transaction_function_dump_restore)
-          for pass in 1 2 3; do
+          for pass in 1 2 3 4 5; do
             python3 dev.py test --args --async-backend=asyncio "${tests[@]}" 2>&1 | tee "$RUNNER_TEMP/test-$pass" || exit 1
             grep -F '8 passed' "$RUNNER_TEMP/test-$pass"
           done
-  regression:
+  engine:
     if: github.repository == 'wildchaser1703/valkey-glide'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -58,16 +57,76 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 8
       - uses: ./.github/actions/install-shared-dependencies
         with:
           os: ubuntu
           target: x86_64-unknown-linux-gnu
           github-token: ${{ secrets.GITHUB_TOKEN }}
           engine-version: '9.2'
-      - name: Check which assertions fail before the routing change
+      - name: Confirm the regression tests fail on the original PR
         shell: bash
-        working-directory: glide-core/redis-rs/redis
         run: |
           set -euo pipefail
-          cargo test --locked --lib -- function_load_and_dump_require_a_primary_without_pinning_a_slot function_dump_alone_does_not_require_a_primary tracking_redirect_is_rejected_before_fan_out
+          git diff --check "$ORIGINAL" HEAD -- glide-core
+          git merge-base --is-ancestor "$BASE" "$ORIGINAL"
+          git restore --source=f2272da04d9cac9b6d7e348970bc8e03d8524db6 -- glide-core/redis-rs/redis/src
+          cd glide-core/redis-rs/redis
+          if cargo test --locked --release --lib -- function_load_and_dump_require_a_primary_without_pinning_a_slot function_dump_alone_does_not_require_a_primary tracking_redirect_is_rejected_before_fan_out 2>&1 | tee "$RUNNER_TEMP/red"; then exit 1; fi
+          grep -F 'function_load_and_dump_require_a_primary_without_pinning_a_slot ... FAILED' "$RUNNER_TEMP/red"
+          grep -F 'tracking_redirect_is_rejected_before_fan_out ... FAILED' "$RUNNER_TEMP/red"
+          grep -F 'function_dump_alone_does_not_require_a_primary ... ok' "$RUNNER_TEMP/red"
+          git restore -- src
+      - name: Run routing, engine unit tests and Clippy
+        working-directory: glide-core/redis-rs/redis
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- src
+          cargo test --locked --release --lib | tee "$RUNNER_TEMP/green"
+          grep -F 'test_keyless_subcommand_routing ... ok' "$RUNNER_TEMP/green"
+          grep -F 'function_load_and_dump_require_a_primary_without_pinning_a_slot ... ok' "$RUNNER_TEMP/green"
+          grep -F 'tracking_redirect_is_rejected_before_fan_out ... ok' "$RUNNER_TEMP/green"
+          cargo build --locked --release
+          cargo clippy --locked -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Check Rust formatting
+        if: always() && !cancelled()
+        working-directory: glide-core/redis-rs/redis
+        run: cargo fmt --all -- --check
+  core:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 8
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.2'
+      - name: Exercise real cluster and standalone routes on Valkey 9.2
+        shell: bash
+        working-directory: glide-core
+        run: |
+          set -euo pipefail
+          redis-server --version
+          cargo test --locked --features "$FEATURES" --test test_cluster_client -- test_transaction_with_cluster_myid_uses_the_key_slot test_send_routing | tee "$RUNNER_TEMP/cluster"
+          grep -F 'test_transaction_with_cluster_myid_uses_the_key_slot ... ok' "$RUNNER_TEMP/cluster"
+          cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_send_request_to_all_nodes test_tracking_redirect_is_not_broadcast_to_replicas test_pipeline_with_node_local_state_uses_primary | tee "$RUNNER_TEMP/standalone"
+          grep -F 'test_tracking_redirect_is_not_broadcast_to_replicas ... ok' "$RUNNER_TEMP/standalone"
+          cargo test --locked --features "$FEATURES" --test test_client -- test_pipeline_per_command_route test_pipeline_multi_slot_routing test_pipeline_all_nodes_routing test_pipeline_all_primary_routing
+      - name: Core units and lint
+        working-directory: glide-core
+        run: |
+          cargo test --locked --features "$FEATURES" --lib
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo check --locked --no-default-features
+      - name: Check core formatting
+        if: always() && !cancelled()
+        working-directory: glide-core
+        run: cargo fmt --all -- --check
