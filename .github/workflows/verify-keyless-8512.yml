@@ -131,6 +131,9 @@ jobs:
           grep -F 'test_script_debug_no_clears_all_primaries ... FAILED' "$RUNNER_TEMP/script-red"
           if cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_tracking_redirect_uses_single_node 2>&1 | tee "$RUNNER_TEMP/standalone-red"; then exit 1; fi
           test "$(grep -Ec 'test_tracking_redirect_uses_single_node.*[.][.][.] FAILED' "$RUNNER_TEMP/standalone-red")" -eq 2
+          git restore --source=d8b82289c38556b774ab77fdf2163f5528c6b086 -- "$file" "$standalone"
+          if cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_tracking_redirect_uses_single_node 2>&1 | tee "$RUNNER_TEMP/caching-red"; then exit 1; fi
+          test "$(grep -Ec 'test_tracking_redirect_uses_single_node.*[.][.][.] FAILED' "$RUNNER_TEMP/caching-red")" -eq 2
       - name: Exercise real cluster and standalone routes on Valkey 9.2
         shell: bash
         working-directory: glide-core
