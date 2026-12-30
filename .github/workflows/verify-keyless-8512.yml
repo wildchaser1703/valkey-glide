@@ -1,0 +1,52 @@
+name: Check GLIDE transaction routing
+on:
+  push:
+    branches: ['ci/verify-keyless-8512']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+  FEATURES: proto,socket-layer,standalone_heartbeat
+  BASE: dbc129e71d861f91181a4ed8acc60a712a5a9d29
+  ORIGINAL: 348f5c53d19f23f0aaefda8309d32aefcff76305
+jobs:
+  comparison:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13']
+        revision: ['dbc129e71d861f91181a4ed8acc60a712a5a9d29', '348f5c53d19f23f0aaefda8309d32aefcff76305']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/python/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.revision }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: ./.github/actions/build-python-wrapper
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.2'
+      - name: Exercise sync and async transactions on RESP2 and RESP3
+        working-directory: python
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          redis-server --version
+          tests=(tests/async_tests/test_batch.py::TestBatch::test_transaction_function_dump_restore tests/sync_tests/test_sync_batch.py::TestSyncBatch::test_sync_transaction_function_dump_restore)
+          for pass in 1 2 3; do
+            python3 dev.py test --args --async-backend=asyncio "${tests[@]}" 2>&1 | tee "$RUNNER_TEMP/test-$pass" || exit 1
+            grep -F '8 passed' "$RUNNER_TEMP/test-$pass"
+          done
