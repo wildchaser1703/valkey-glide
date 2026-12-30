@@ -1,0 +1,60 @@
+name: Check Python pool creation and test consistency
+on:
+  push:
+    branches: ['ci/verify-pool-8511']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+jobs:
+  python:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Check the PR diff and exercise the scanner on the current upstream base
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = "2702c9b16647e1e85a1cd966f507e71bff9271a4"
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          git fetch --no-tags --depth=1 https://github.com/valkey-io/valkey-glide.git 0d7b073d4c0cc5875d94484f9be55baa69f60080
+          git worktree add --detach "$RUNNER_TEMP/upstream" FETCH_HEAD
+          git diff 2db4323adc409d68161b673de86dffd46b802902 HEAD -- python | git -C "$RUNNER_TEMP/upstream" apply -
+          cd "$RUNNER_TEMP/upstream/python"
+          python3 - <<'PY'
+          import runpy
+          tests = runpy.run_path("tests/test_api_consistency.py")["TestConsistency"]()
+          tests.test_api_consistency()
+          tests.test_tests_consistency()
+          print("Upstream with the patch passed both consistency checks")
+          PY
+      - uses: ./.github/actions/build-python-wrapper
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          engine-version: '9.0.1'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test the scanner and both pool clients on asyncio and Trio
+        working-directory: python
+        shell: bash
+        run: |
+          .env/bin/python -m pytest -v tests/test_api_consistency.py tests/async_tests/test_pool_creation.py --async-backend=asyncio --async-backend=trio | tee "$RUNNER_TEMP/result"
+          grep -E '[[:space:]]22 passed' "$RUNNER_TEMP/result"
+      - name: Test both clients with TLS
+        working-directory: python
+        shell: bash
+        run: |
+          .env/bin/python -m pytest -v tests/async_tests/test_pool_creation.py --tls --async-backend=asyncio | tee "$RUNNER_TEMP/tls"
+          grep -E '[[:space:]]10 passed' "$RUNNER_TEMP/tls"
+      - name: Check Python formatting, lint and types
+        working-directory: python
+        run: python3 dev.py lint --check
