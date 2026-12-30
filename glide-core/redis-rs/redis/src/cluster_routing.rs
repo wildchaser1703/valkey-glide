@@ -1133,6 +1133,18 @@ impl RoutingInfo {
 
             RouteBy::MultiShard(arg_pattern) => multi_shard(r, cmd, 1, arg_pattern),
 
+            // Debug mode belongs to the connection. A random reset can leave another
+            // connection rejecting EVALSHA. Keep YES and SYNC on a single node.
+            RouteBy::Random
+                if cmd == b"SCRIPT DEBUG"
+                    && r.arg_idx(2)
+                        .is_some_and(|mode| mode.eq_ignore_ascii_case(b"NO")) =>
+            {
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllNodes,
+                    Some(ResponsePolicy::AllSucceeded),
+                )))
+            }
             RouteBy::Random => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
 
             RouteBy::RandomPrimary => Some(RoutingInfo::SingleNode(
@@ -2905,6 +2917,9 @@ mod tests_routing {
             (cmd("CLUSTER").arg("ADDSLOTSRANGE").arg(0).arg(42), &random),
             (cmd("CLUSTER").arg("NEWSUBCOMMAND"), &random),
             (cmd("FUNCTION").arg("DUMP"), &random),
+            (cmd("SCRIPT").arg("DEBUG").arg("YES"), &random),
+            (cmd("SCRIPT").arg("DEBUG").arg("SYNC"), &random),
+            (cmd("script").arg("debug").arg("No"), &all_nodes),
             (cmd("XGROUP").arg("HELP"), &random),
             (cmd("ACL").arg("LOAD"), &all_nodes),
             (cmd("CLIENT").arg("CACHING").arg("YES"), &all_nodes),
