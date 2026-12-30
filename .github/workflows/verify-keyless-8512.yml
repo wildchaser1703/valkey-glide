@@ -50,3 +50,24 @@ jobs:
             python3 dev.py test --args --async-backend=asyncio "${tests[@]}" 2>&1 | tee "$RUNNER_TEMP/test-$pass" || exit 1
             grep -F '8 passed' "$RUNNER_TEMP/test-$pass"
           done
+  regression:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.2'
+      - name: Check which assertions fail before the routing change
+        shell: bash
+        working-directory: glide-core/redis-rs/redis
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib -- function_load_and_dump_require_a_primary_without_pinning_a_slot function_dump_alone_does_not_require_a_primary tracking_redirect_is_rejected_before_fan_out

@@ -6811,6 +6811,35 @@ mod pipeline_routing_tests {
     }
 
     #[test]
+    fn function_load_and_dump_require_a_primary_without_pinning_a_slot() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic().cmd("FUNCTION").arg("LOAD").arg("code");
+        pipeline.cmd("FUNCTION").arg("DUMP");
+        let route = route_for_pipeline(&pipeline).unwrap().unwrap();
+        assert_eq!(route.slot_addr(), SlotAddr::Master);
+
+        // A real key still chooses the slot, even when the keyed command is a read.
+        pipeline.get("{foo}key");
+        assert_eq!(
+            route_for_pipeline(&pipeline),
+            Ok(Some(Route::new(12182, SlotAddr::Master)))
+        );
+    }
+
+    #[test]
+    fn function_dump_alone_does_not_require_a_primary() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic().cmd("FUNCTION").arg("DUMP");
+        assert_eq!(route_for_pipeline(&pipeline), Ok(None));
+
+        pipeline.get("{foo}key");
+        assert_eq!(
+            route_for_pipeline(&pipeline),
+            Ok(Some(Route::new(12182, SlotAddr::ReplicaOptional)))
+        );
+    }
+
+    #[test]
     fn test_prefer_primary_route_over_replica() {
         let mut pipeline = crate::Pipeline::new();
         pipeline.atomic();
@@ -9166,6 +9195,39 @@ pub(super) mod refresh_task_resolution_tests {
         core: &Arc<InnerCore<RecordingConnection>>,
     ) -> Vec<PendingRequest<RecordingConnection>> {
         std::iter::from_fn(|| core.pending_requests_rx.lock().unwrap().try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn tracking_redirect_is_rejected_before_fan_out() {
+        use futures::FutureExt;
+
+        let core = core_with_two_connected_primaries();
+        let mut cmd = crate::cmd("client");
+        cmd.arg("tracking")
+            .arg("on")
+            .arg("optin")
+            .arg("ReDiReCt")
+            .arg(42);
+        let cmd = Arc::new(cmd);
+        let (routing, policy) = multi_node_routing(&cmd);
+        let result = ClusterConnInner::execute_on_multiple_nodes(
+            &cmd,
+            &routing,
+            core.clone(),
+            policy,
+            None,
+        )
+        .now_or_never();
+        assert!(matches!(
+            result,
+            Some(Err((_, err))) if err.kind() == ErrorKind::ClientError
+        ));
+        assert!(sent_parts(&core).is_empty());
+
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.add_command(cmd.as_ref().clone());
+        let result = map_pipeline_to_nodes(&pipeline, core, None).await;
+        assert!(matches!(result, Err((_, err)) if err.kind() == ErrorKind::ClientError));
     }
 
     #[tokio::test]
