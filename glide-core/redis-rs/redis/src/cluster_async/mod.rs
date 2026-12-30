@@ -9224,14 +9224,9 @@ pub(super) mod refresh_task_resolution_tests {
             .arg(42);
         let cmd = Arc::new(cmd);
         let (routing, policy) = multi_node_routing(&cmd);
-        let result = ClusterConnInner::execute_on_multiple_nodes(
-            &cmd,
-            &routing,
-            core.clone(),
-            policy,
-            None,
-        )
-        .now_or_never();
+        let result =
+            ClusterConnInner::execute_on_multiple_nodes(&cmd, &routing, core.clone(), policy, None)
+                .now_or_never();
         assert!(matches!(
             result,
             Some(Err((_, err))) if err.kind() == ErrorKind::ClientError

@@ -1404,7 +1404,7 @@ pub(crate) fn route_for_pipeline(pipeline: &crate::Pipeline) -> RedisResult<Opti
                 if let Some(current) = route {
                     if current.slot() != next.slot() {
                         return Err(
-                            (ErrorKind::CrossSlot, "Received crossed slots in pipeline").into(),
+                            (ErrorKind::CrossSlot, "Received crossed slots in pipeline").into()
                         );
                     }
                     if current.slot_addr() != SlotAddr::ReplicaOptional {

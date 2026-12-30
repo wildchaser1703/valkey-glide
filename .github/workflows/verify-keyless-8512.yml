@@ -21,6 +21,8 @@ jobs:
         include:
           - python: '3.13'
             revision: dbc129e71d861f91181a4ed8acc60a712a5a9d29
+          - python: '3.14t'
+            revision: dbc129e71d861f91181a4ed8acc60a712a5a9d29
           - python: '3.13'
             revision: ${{ github.sha }}
           - python: '3.14t'
@@ -63,7 +65,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 8
+          fetch-depth: 20
       - uses: ./.github/actions/install-shared-dependencies
         with:
           os: ubuntu
@@ -109,7 +111,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 8
+          fetch-depth: 20
       - uses: ./.github/actions/install-shared-dependencies
         with:
           os: ubuntu
