@@ -118,28 +118,31 @@ jobs:
           target: x86_64-unknown-linux-gnu
           github-token: ${{ secrets.GITHUB_TOKEN }}
           engine-version: '9.2'
-      - name: Reproduce a stale debugger on the previous revision
+      - name: Reproduce stale debugging and a blocked standalone redirect
         working-directory: glide-core
         shell: bash
         run: |
           set -euo pipefail
           file=redis-rs/redis/src/cluster_routing.rs
-          trap 'git restore -- "$file"' EXIT
-          git restore --source=e5bedd32a6a3c036156d335ac28d428650cdd100 -- "$file"
+          standalone=src/client/standalone_client.rs
+          trap 'git restore -- "$file" "$standalone"' EXIT
+          git restore --source=e5bedd32a6a3c036156d335ac28d428650cdd100 -- "$file" "$standalone"
           if cargo test --locked --features "$FEATURES" --test test_cluster_client -- test_script_debug_no_clears_all_primaries 2>&1 | tee "$RUNNER_TEMP/script-red"; then exit 1; fi
           grep -F 'test_script_debug_no_clears_all_primaries ... FAILED' "$RUNNER_TEMP/script-red"
+          if cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_tracking_redirect_uses_single_node 2>&1 | tee "$RUNNER_TEMP/standalone-red"; then exit 1; fi
+          test "$(grep -Ec 'test_tracking_redirect_uses_single_node.*[.][.][.] FAILED' "$RUNNER_TEMP/standalone-red")" -eq 2
       - name: Exercise real cluster and standalone routes on Valkey 9.2
         shell: bash
         working-directory: glide-core
         run: |
           set -euo pipefail
-          git diff --exit-code -- redis-rs/redis/src
+          git diff --exit-code -- redis-rs/redis/src src/client/standalone_client.rs
           redis-server --version
           cargo test --locked --features "$FEATURES" --test test_cluster_client -- test_transaction_with_cluster_myid_uses_the_key_slot test_send_routing test_script_debug_no_clears_all_primaries | tee "$RUNNER_TEMP/cluster"
           grep -F 'test_script_debug_no_clears_all_primaries ... ok' "$RUNNER_TEMP/cluster"
           grep -F 'test_transaction_with_cluster_myid_uses_the_key_slot ... ok' "$RUNNER_TEMP/cluster"
-          cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_send_request_to_all_nodes test_tracking_redirect_is_not_broadcast_to_replicas test_pipeline_with_node_local_state_uses_primary | tee "$RUNNER_TEMP/standalone"
-          grep -F 'test_tracking_redirect_is_not_broadcast_to_replicas ... ok' "$RUNNER_TEMP/standalone"
+          cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_send_request_to_all_nodes test_tracking_redirect_uses_single_node test_pipeline_with_node_local_state_uses_primary | tee "$RUNNER_TEMP/standalone"
+          test "$(grep -Ec 'test_tracking_redirect_uses_single_node.*[.][.][.] ok' "$RUNNER_TEMP/standalone")" -eq 2
           cargo test --locked --features "$FEATURES" --test test_client -- test_pipeline_per_command_route test_pipeline_multi_slot_routing test_pipeline_all_nodes_routing test_pipeline_all_primary_routing
       - name: Core units and lint
         working-directory: glide-core
@@ -153,6 +156,16 @@ jobs:
         run: cargo fmt --all -- --check
   java:
     if: github.repository == 'wildchaser1703/valkey-glide'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - jdk: '8'
+            engine: '9.2'
+          - jdk: '17'
+            engine: '9.2'
+          - jdk: '17'
+            engine: '6.2'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -162,11 +175,11 @@ jobs:
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
         with:
           distribution: corretto
-          java-version: '8'
+          java-version: ${{ matrix.jdk == '8' && '8' || '11' }}
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
         with:
           distribution: corretto
-          java-version: '11'
+          java-version: ${{ matrix.jdk == '8' && '11' || '17' }}
       - uses: ./.github/actions/install-shared-dependencies
         with:
           os: ubuntu
@@ -174,16 +187,18 @@ jobs:
           language: java
           protoc-version: '29.1'
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          engine-version: '9.2'
-      - name: Verify SCRIPT DEBUG on Java 8
+          engine-version: ${{ matrix.engine }}
+      - name: Verify SCRIPT DEBUG on each Java client
         working-directory: java
         shell: bash
         run: |
           set -euo pipefail
+          flags=()
+          if [[ "${{ matrix.jdk }}" == '8' ]]; then flags+=(-PtestJava8=true); fi
           ulimit -n 65536 2>/dev/null || true
           redis-server --version
           for pass in 1 2 3; do
-            ./gradlew --build-cache --console=plain -PtestJava8=true :integTest:test --tests 'glide.SharedCommandTests.scriptDebug_test' --rerun -x javadoc | tee "$RUNNER_TEMP/java-$pass"
+            ./gradlew --build-cache --console=plain "${flags[@]}" :integTest:test --tests 'glide.SharedCommandTests.scriptDebug_test' --rerun -x javadoc | tee "$RUNNER_TEMP/java-$pass"
             python3 - <<'PY'
           import xml.etree.ElementTree as ET
           suite = ET.parse('integTest/build/test-results/test/TEST-glide.SharedCommandTests.xml').getroot()

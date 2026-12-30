@@ -728,9 +728,8 @@ impl ResponsePolicy {
     }
 }
 
-/// Reject a redirect before sending it to several servers. Client IDs are
-/// local to each server, so the same ID can identify unrelated clients.
-pub fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
+/// A CLIENT TRACKING redirect targets a client ID local to one server.
+pub fn is_tracking_redirect(cmd: &impl Routable) -> bool {
     if !cmd
         .arg_idx(0)
         .is_some_and(|s| s.eq_ignore_ascii_case(b"CLIENT"))
@@ -738,7 +737,7 @@ pub fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
             .arg_idx(1)
             .is_some_and(|s| s.eq_ignore_ascii_case(b"TRACKING"))
     {
-        return Ok(());
+        return false;
     }
 
     // CLIENT TRACKING ON [REDIRECT id] [BCAST] [PREFIX prefix] ...
@@ -746,17 +745,24 @@ pub fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
     let mut index = 3;
     while let Some(arg) = cmd.arg_idx(index) {
         if arg.eq_ignore_ascii_case(b"REDIRECT") {
-            return Err((
-                ErrorKind::ClientError,
-                "CLIENT TRACKING REDIRECT requires a single-node route",
-            )
-                .into());
+            return true;
         }
         index += if arg.eq_ignore_ascii_case(b"PREFIX") {
             2
         } else {
             1
         };
+    }
+    false
+}
+
+pub(crate) fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
+    if is_tracking_redirect(cmd) {
+        return Err((
+            ErrorKind::ClientError,
+            "CLIENT TRACKING REDIRECT requires a single-node route",
+        )
+            .into());
     }
     Ok(())
 }
