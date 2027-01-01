@@ -1,0 +1,111 @@
+name: Verify routing review for GLIDE 8512
+on:
+  push:
+    branches: ['ci/verify-8512-review']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+  FEATURES: proto,socket-layer,standalone_heartbeat
+jobs:
+  engine:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: glide-core/redis-rs/redis
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.2'
+      - name: Check test files and formatting
+        run: |
+          set -euo pipefail
+          git diff --check 5fb5122bf58b56d55ebcc805399490bb09d01aa1 HEAD
+          test "$(git hash-object src/cluster_async/mod.rs)" = 8f82955e06240184e3e0e0945353254fa0ee4dbe
+          cargo fmt --all -- --check
+      - name: Run engine unit tests
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib | tee "$RUNNER_TEMP/green"
+          grep -F 'test_prefer_primary_route_over_replica ... ok' "$RUNNER_TEMP/green"
+          grep -F 'read_only_all_primaries_command_keeps_the_replica_route ... ok' "$RUNNER_TEMP/green"
+          grep -F 'tracking_redirect_is_rejected_before_fan_out ... ok' "$RUNNER_TEMP/green"
+      - name: Prove SET must upgrade a GET route
+        run: |
+          set -euo pipefail
+          file=src/cluster_async/pipeline_routing.rs
+          trap 'git restore -- "$file"' EXIT
+          sed -i 's/if current.slot_addr() != SlotAddr::ReplicaOptional {/if true {/' "$file"
+          if cargo test --locked --lib test_prefer_primary_route_over_replica 2>&1 | tee "$RUNNER_TEMP/set-red"; then exit 1; fi
+          grep -F 'test_prefer_primary_route_over_replica ... FAILED' "$RUNNER_TEMP/set-red"
+          grep -F 'ReplicaOptional' "$RUNNER_TEMP/set-red"
+      - name: Prove DBSIZE must not force a primary
+        run: |
+          set -euo pipefail
+          file=src/cluster_async/pipeline_routing.rs
+          trap 'git restore -- "$file"' EXIT
+          git diff --exit-code -- src
+          sed -i 's/needs_primary = needs_primary || !cluster_routing::is_readonly(cmd.as_ref());/needs_primary = true;/' "$file"
+          if cargo test --locked --lib read_only_all_primaries_command_keeps_the_replica_route 2>&1 | tee "$RUNNER_TEMP/dbsize-red"; then exit 1; fi
+          grep -F 'read_only_all_primaries_command_keeps_the_replica_route ... FAILED' "$RUNNER_TEMP/dbsize-red"
+          grep -F 'ReplicaOptional' "$RUNNER_TEMP/dbsize-red"
+      - name: Check the unmodified engine with Clippy
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- src
+          cargo clippy --locked -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+  standalone:
+    if: github.repository == 'wildchaser1703/valkey-glide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: glide-core
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-shared-dependencies
+        with:
+          os: ubuntu
+          target: x86_64-unknown-linux-gnu
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          engine-version: '9.2'
+      - name: Check formatting and exercise standalone routing
+        run: |
+          set -euo pipefail
+          test "$(git hash-object tests/test_standalone_client.rs)" = 2696c74b8f60147906855b1adff888d0d23fcd39
+          cargo fmt --all -- --check
+          cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_send_request_to_all_nodes test_tracking_redirect_uses_single_node | tee "$RUNNER_TEMP/standalone"
+          test "$(grep -Ec 'test_send_request_to_all_nodes.*[.][.][.] ok' "$RUNNER_TEMP/standalone")" -eq 3
+          test "$(grep -Ec 'test_tracking_redirect_uses_single_node.*[.][.][.] ok' "$RUNNER_TEMP/standalone")" -eq 2
+      - name: Prove a literal prefix must be skipped when checking redirects
+        run: |
+          set -euo pipefail
+          file=redis-rs/redis/src/cluster_routing.rs
+          trap 'git restore -- "$file"' EXIT
+          sed -i 's/index += if arg.eq_ignore_ascii_case(b"PREFIX") {/index += if false {/' "$file"
+          if cargo test --locked --features "$FEATURES" --test test_standalone_client -- test_send_request_to_all_nodes 2>&1 | tee "$RUNNER_TEMP/prefix-red"; then exit 1; fi
+          test "$(grep -Ec 'test_send_request_to_all_nodes.*[.][.][.] FAILED' "$RUNNER_TEMP/prefix-red")" -eq 1
+          grep -F '2 passed; 1 failed' "$RUNNER_TEMP/prefix-red"
+      - name: Run core unit tests and Clippy after restoring sources
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- src tests redis-rs/redis/src
+          cargo test --locked --features "$FEATURES" --lib
+          cargo clippy --locked --all-targets -- -D warnings
